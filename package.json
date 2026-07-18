@@ -1,5 +1,5 @@
 {
-  "version": "0.7.0",
+  "version": "0.7.2-hogangnono",
   "name": "com.telerik.plugins.nativepagetransitions",
   "cordova_name": "Native Page Transitions",
   "description": "Slide out the current page to reveal the next one. By a native transitions.",

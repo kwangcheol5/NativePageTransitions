@@ -2,9 +2,14 @@ package com.telerik.plugins.nativepagetransitions;
 
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.PixelCopy;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -23,6 +28,8 @@ import org.json.JSONObject;
 
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class NativePageTransitions extends CordovaPlugin {
 
@@ -60,6 +67,15 @@ public class NativePageTransitions extends CordovaPlugin {
   // this plugin listens to page changes, so only kick in a transition when it was actually requested by the JS bridge
   private String lastCallbackID;
   private static boolean isCrosswalk;
+
+  // the screenshot cover and the view animations have no owner once the JS handshake breaks
+  // (cancel/error between the delay=-1 call and executePendingTransition), so watchdogs
+  // guarantee the webview always becomes visible again and the JS callback always settles
+  private static final long PENDING_COVER_TIMEOUT_MS = 4000;
+  private static final long COMPLETION_SLACK_MS = 1000;
+  private final Handler uiHandler = new Handler(Looper.getMainLooper());
+  private Runnable pendingCoverWatchdog;
+  private Runnable completionWatchdog;
 
   static {
     try {
@@ -124,20 +140,19 @@ public class NativePageTransitions extends CordovaPlugin {
         doFlipTransition();
       } else if (ACTION_DRAWER.equalsIgnoreCase(_action)) {
         doDrawerTransition();
+      } else {
+        // never leave executePendingTransition unanswered - the JS side waits forever otherwise
+        callbackContext.error("no pending transition");
       }
       return true;
     } else if (ACTION_CANCEL_PENDING_TRANSITION.equalsIgnoreCase(action)) {
       lastCallbackID = null;
+      calledFromJS = false;
       cordova.getActivity().runOnUiThread(new Runnable() {
         @Override
         public void run() {
-          if (fixedImageViewTop != null) {
-            fixedImageViewTop.setImageBitmap(null);
-          }
-          if (fixedImageViewBottom != null) {
-            fixedImageViewBottom.setImageBitmap(null);
-          }
-          imageView.setImageBitmap(null);
+          cancelWatchdogs();
+          clearCover();
           _callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
         }
       });
@@ -204,6 +219,7 @@ public class NativePageTransitions extends CordovaPlugin {
           if (delay > -1) {
             doSlideTransition();
           } else {
+            schedulePendingCoverWatchdog();
             _callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
           }
         }
@@ -238,18 +254,12 @@ public class NativePageTransitions extends CordovaPlugin {
                 imageView2.setX(drawerNonOverlappingSpace / 2);
               }
             }
-            View view = getView();
-            view.setDrawingCacheEnabled(true);
-            Bitmap cache = view.getDrawingCache();
-            if (cache != null) {
-              bitmap = Bitmap.createBitmap(cache, "left".equals(drawerOrigin) ? 0 : drawerNonOverlappingSpace, 0, getView().getWidth()- drawerNonOverlappingSpace, getView().getHeight());
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.HONEYCOMB_MR1) {
-                bitmap.setHasAlpha(false);
-              }
+            Bitmap fullBitmap = getBitmap();
+            if (fullBitmap != null) {
+              bitmap = Bitmap.createBitmap(fullBitmap, "left".equals(drawerOrigin) ? 0 : drawerNonOverlappingSpace, 0, getView().getWidth()- drawerNonOverlappingSpace, getView().getHeight());
               imageView2.setImageBitmap(bitmap);
               bringToFront(imageView2);
-            }            
-            view.setDrawingCacheEnabled(false);
+            }
           }
 
           if (href != null && !"null".equals(href)) {
@@ -261,6 +271,7 @@ public class NativePageTransitions extends CordovaPlugin {
           if (delay > -1) {
             doDrawerTransition();
           } else {
+            schedulePendingCoverWatchdog();
             _callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
           }
         }
@@ -286,6 +297,7 @@ public class NativePageTransitions extends CordovaPlugin {
           if (delay > -1) {
             doFadeTransition();
           } else {
+            schedulePendingCoverWatchdog();
             _callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
           }
         }
@@ -315,6 +327,7 @@ public class NativePageTransitions extends CordovaPlugin {
           if (delay > -1) {
             doFlipTransition();
           } else {
+            schedulePendingCoverWatchdog();
             _callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
           }
         }
@@ -325,9 +338,11 @@ public class NativePageTransitions extends CordovaPlugin {
 
   private void doFadeTransition() {
     if (!calledFromJS || this._callbackContext.getCallbackId().equals(lastCallbackID)) {
+      respondToStaleExecute();
       return;
     }
     lastCallbackID = this._callbackContext.getCallbackId();
+    scheduleCompletionWatchdog(this._callbackContext, delay + duration + COMPLETION_SLACK_MS);
 
     new Timer().schedule(new TimerTask() {
       public void run() {
@@ -336,6 +351,9 @@ public class NativePageTransitions extends CordovaPlugin {
         cordova.getActivity().runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            // a leftover fillAfter transform from an interrupted transition would distort this one
+            getView().clearAnimation();
+            imageView.clearAnimation();
 
             final Animation[] animations = new Animation[] {
                 AnimationFactory.fadeOutAnimation(duration, imageView),
@@ -349,6 +367,7 @@ public class NativePageTransitions extends CordovaPlugin {
 
               @Override
               public void onAnimationEnd(Animation animation) {
+                cancelWatchdogs();
                 bringToFront(getView());
 //                animation.reset();
                 getView().clearAnimation();
@@ -388,9 +407,11 @@ public class NativePageTransitions extends CordovaPlugin {
 
   private void doFlipTransition() {
     if (!calledFromJS || this._callbackContext.getCallbackId().equals(lastCallbackID)) {
+      respondToStaleExecute();
       return;
     }
     lastCallbackID = this._callbackContext.getCallbackId();
+    scheduleCompletionWatchdog(this._callbackContext, delay + duration + COMPLETION_SLACK_MS);
 
     new Timer().schedule(new TimerTask() {
       public void run() {
@@ -399,6 +420,9 @@ public class NativePageTransitions extends CordovaPlugin {
         cordova.getActivity().runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            // a leftover fillAfter transform from an interrupted transition would distort this one
+            getView().clearAnimation();
+            imageView.clearAnimation();
 
             AnimationFactory.FlipDirection flipDirection;
             if ("left".equals(direction)) {
@@ -436,6 +460,7 @@ public class NativePageTransitions extends CordovaPlugin {
 
               @Override
               public void onAnimationEnd(Animation animation) {
+                cancelWatchdogs();
                 animation.reset();
                 getView().clearAnimation();
                 if (backgroundColor != null && backgroundColor.startsWith("#")) {
@@ -462,9 +487,11 @@ public class NativePageTransitions extends CordovaPlugin {
 
   private void doSlideTransition() {
     if (!calledFromJS || this._callbackContext.getCallbackId().equals(lastCallbackID)) {
+      respondToStaleExecute();
       return;
     }
     lastCallbackID = this._callbackContext.getCallbackId();
+    scheduleCompletionWatchdog(this._callbackContext, delay + duration + COMPLETION_SLACK_MS);
 
     new Timer().schedule(new TimerTask() {
       public void run() {
@@ -473,6 +500,10 @@ public class NativePageTransitions extends CordovaPlugin {
         cordova.getActivity().runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            // a leftover fillAfter transform from an interrupted transition would distort this one
+            getView().clearAnimation();
+            imageView.clearAnimation();
+
             float transitionToX = 0;
             float transitionToY = 0;
             int translateAnimationY = TranslateAnimation.RELATIVE_TO_PARENT;
@@ -564,25 +595,24 @@ public class NativePageTransitions extends CordovaPlugin {
 
               @Override
               public void onAnimationEnd(Animation animation) {
-                // prevent a flash by removing the optional fixed header/footer screenshots after a little delay
-                if (fixedImageViewTop != null || fixedImageViewBottom != null) {
-                  new Timer().schedule(new TimerTask() {
-                    public void run() {
-                      cordova.getActivity().runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                          if (fixedImageViewTop != null) {
-                            fixedImageViewTop.setImageBitmap(null);
-                          }
-                          if (fixedImageViewBottom != null) {
-                            fixedImageViewBottom.setImageBitmap(null);
-                          }
-                          imageView.setImageBitmap(null);
+                cancelWatchdogs();
+                // prevent a flash by removing the screenshots (and optional fixed header/footer) after a little delay
+                new Timer().schedule(new TimerTask() {
+                  public void run() {
+                    cordova.getActivity().runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                        if (fixedImageViewTop != null) {
+                          fixedImageViewTop.setImageBitmap(null);
                         }
-                      });
-                    }
-                  }, 20);
-                }
+                        if (fixedImageViewBottom != null) {
+                          fixedImageViewBottom.setImageBitmap(null);
+                        }
+                        imageView.setImageBitmap(null);
+                      }
+                    });
+                  }
+                }, 20);
                 bringToFront(getView());
                 _callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
               }
@@ -621,9 +651,11 @@ public class NativePageTransitions extends CordovaPlugin {
 
   private void doDrawerTransition() {
     if (!calledFromJS || this._callbackContext.getCallbackId().equals(lastCallbackID)) {
+      respondToStaleExecute();
       return;
     }
     lastCallbackID = this._callbackContext.getCallbackId();
+    scheduleCompletionWatchdog(this._callbackContext, delay + duration + COMPLETION_SLACK_MS);
 
     new Timer().schedule(new TimerTask() {
       public void run() {
@@ -632,6 +664,10 @@ public class NativePageTransitions extends CordovaPlugin {
         cordova.getActivity().runOnUiThread(new Runnable() {
           @Override
           public void run() {
+            // a leftover fillAfter transform from an interrupted transition would distort this one
+            getView().clearAnimation();
+            imageView.clearAnimation();
+            imageView2.clearAnimation();
 
             float width = getView().getWidth();
             float transitionToX = 0;
@@ -666,6 +702,7 @@ public class NativePageTransitions extends CordovaPlugin {
 
               @Override
               public void onAnimationEnd(Animation animation) {
+                cancelWatchdogs();
                 if ("close".equals(drawerAction)) {
                   imageView.setImageBitmap(null);
                   imageView2.setImageBitmap(null);
@@ -711,6 +748,68 @@ public class NativePageTransitions extends CordovaPlugin {
     }
   }
 
+  // answers a stale/duplicate executePendingTransition so the JS promise always settles
+  private void respondToStaleExecute() {
+    if (_callbackContext != null && !_callbackContext.getCallbackId().equals(lastCallbackID)) {
+      _callbackContext.error("no pending transition to execute");
+    }
+  }
+
+  private void schedulePendingCoverWatchdog() {
+    cancelWatchdogs();
+    pendingCoverWatchdog = new Runnable() {
+      @Override
+      public void run() {
+        pendingCoverWatchdog = null;
+        // executePendingTransition never arrived: drop the screenshot cover so the live webview shows again
+        calledFromJS = false;
+        clearCover();
+      }
+    };
+    uiHandler.postDelayed(pendingCoverWatchdog, PENDING_COVER_TIMEOUT_MS);
+  }
+
+  private void scheduleCompletionWatchdog(final CallbackContext callbackContext, long timeoutMs) {
+    cancelWatchdogs();
+    completionWatchdog = new Runnable() {
+      @Override
+      public void run() {
+        completionWatchdog = null;
+        // the animation-end callback never fired: force a clean end state and unblock the JS side
+        getView().clearAnimation();
+        imageView.clearAnimation();
+        imageView2.clearAnimation();
+        clearCover();
+        callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK));
+      }
+    };
+    uiHandler.postDelayed(completionWatchdog, timeoutMs);
+  }
+
+  private void cancelWatchdogs() {
+    if (pendingCoverWatchdog != null) {
+      uiHandler.removeCallbacks(pendingCoverWatchdog);
+      pendingCoverWatchdog = null;
+    }
+    if (completionWatchdog != null) {
+      uiHandler.removeCallbacks(completionWatchdog);
+      completionWatchdog = null;
+    }
+  }
+
+  // must run on the UI thread
+  private void clearCover() {
+    imageView.setImageBitmap(null);
+    imageView2.setImageBitmap(null);
+    if (fixedImageViewTop != null) {
+      fixedImageViewTop.setImageBitmap(null);
+    }
+    if (fixedImageViewBottom != null) {
+      fixedImageViewBottom.setImageBitmap(null);
+    }
+    bringToFront(getView());
+  }
+
   private Bitmap getBitmap() {
     Bitmap bitmap = null;
     if (isCrosswalk) {
@@ -720,17 +819,61 @@ public class NativePageTransitions extends CordovaPlugin {
       } catch(Exception ignore) {
       }
     } else {
-      View view = getView();
-      view.setDrawingCacheEnabled(true);
-      Bitmap drawingCache = view.getDrawingCache();
-      if (drawingCache != null) {
-        bitmap = Bitmap.createBitmap(drawingCache);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.HONEYCOMB_MR1) {
-          bitmap.setHasAlpha(false);
-        }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        // the (deprecated) drawing cache renders a software frame that can lag behind the
+        // committed DOM; PixelCopy reads the actual composited pixels instead
+        bitmap = getBitmapViaPixelCopy();
       }
-      view.setDrawingCacheEnabled(false);
+      if (bitmap == null) {
+        View view = getView();
+        view.setDrawingCacheEnabled(true);
+        Bitmap drawingCache = view.getDrawingCache();
+        if (drawingCache != null) {
+          bitmap = Bitmap.createBitmap(drawingCache);
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.HONEYCOMB_MR1) {
+            bitmap.setHasAlpha(false);
+          }
+        }
+        view.setDrawingCacheEnabled(false);
+      }
     }
+    return bitmap;
+  }
+
+  private Bitmap getBitmapViaPixelCopy() {
+    View view = getView();
+    int width = view.getWidth();
+    int height = view.getHeight();
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+    final Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+    int[] location = new int[2];
+    view.getLocationInWindow(location);
+    Rect srcRect = new Rect(location[0], location[1], location[0] + width, location[1] + height);
+    final CountDownLatch latch = new CountDownLatch(1);
+    final int[] copyResult = {PixelCopy.ERROR_UNKNOWN};
+    HandlerThread copyThread = new HandlerThread("npt-pixelcopy");
+    copyThread.start();
+    try {
+      PixelCopy.request(cordova.getActivity().getWindow(), srcRect, bitmap,
+          new PixelCopy.OnPixelCopyFinishedListener() {
+            @Override
+            public void onPixelCopyFinished(int result) {
+              copyResult[0] = result;
+              latch.countDown();
+            }
+          }, new Handler(copyThread.getLooper()));
+      // the copy runs on the system render thread, so this short wait on the UI thread cannot deadlock
+      if (!latch.await(500, TimeUnit.MILLISECONDS) || copyResult[0] != PixelCopy.SUCCESS) {
+        return null;
+      }
+    } catch (Exception e) {
+      return null;
+    } finally {
+      copyThread.quitSafely();
+    }
+    bitmap.setHasAlpha(false);
     return bitmap;
   }
 
